@@ -1,0 +1,128 @@
+# The deployment workflow flux-factory adds to a repository that deploys a Cloudflare Worker with the `cf` CLI (DEPLOYMENT.json method `cloudflare_workflow`).
+# A project that still uses wrangler.toml or wrangler.jsonc and has not run `cf migrate` uses DEPLOY-WORKFLOW-CLOUDFLARE-WRANGLER.yml (method `cloudflare_wrangler_workflow`):
+# `cf build` and `cf deploy` read only cloudflare.config.ts and stop on an unmigrated project.
+# It becomes ordinary, reviewed code in that repository's pull request, so adjust it there. Nothing in it creates a credential: the secret and
+# variable it reads are created by a person, and named in the plan's `credentials`.
+#
+# Two ways in, one workflow:
+#   * workflow_dispatch with environment=test : what flux-factory starts on the feature branch. It deploys the `test` Worker only.
+#   * push to main                            : after a person merges. It deploys `test`, then `prod`. The `prod` job names the GitHub environment
+#                                               `prod`, whose required reviewers are the human approval: the job waits until a person approves it.
+# flux-factory never dispatches `prod` (it deploys to lower environments only, and refuses the name), and never approves anything.
+#
+# Needs cloudflare.config.ts to return a COMPLETE config for each mode, with a different Worker name per mode (modes do not merge like wrangler `env` blocks):
+#   export default defineConfig(({ mode }) => ({
+#     worker: { name: mode === "prod" ? "todo-api" : "todo-api-test", entrypoint: "src/index.ts", compatibilityDate: "2026-01-01", /* bindings: a database of its own per mode */ },
+#   }));
+# `cf build --mode <m>` records the mode in the Build Output and `cf deploy --prebuilt --mode <m>` must name the same one, so each job builds and deploys with one mode.
+# `cf` is a dev dependency of the project (npm i -D cf), so every run uses the version the lock file pins.
+# The deployed URL is not printed by `cf deploy` in a documented form, so the smoke test reads it from the GitHub environment variable APP_URL
+# (for example https://todo-api-test.<your-subdomain>.workers.dev), which a person sets once for each environment after the first deployment.
+# Concurrency: each job has its own group (deploy-test, deploy-prod) with cancel-in-progress false, so two runs for one environment never deploy at once:
+# the second waits, and when a third arrives GitHub drops the waiting one (only one run waits per group). A deployment flux-factory started can therefore be
+# replaced by a newer one while it waits; flux-factory then reports the run as cancelled, not as a failure of the code.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "The GitHub environment to deploy to (flux-factory passes `test`; only a lower one). `prod` is deployed by the push to main below, behind its approval"
+        required: true
+        type: string
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CF_SEND_TELEMETRY: "false"
+
+jobs:
+  test:
+    # A push to main deploys test first; a dispatch deploys the environment it names, but only `test` is ever run here (prod has its own job).
+    if: github.event_name == 'push' || inputs.environment == 'test'
+    runs-on: ubuntu-latest
+    environment: test
+    concurrency:
+      group: deploy-test
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install and test
+        run: |
+          npm ci
+          npm test --if-present
+      - name: Build (no credentials needed)
+        run: npx cf build --mode test
+      - name: Check what would be deployed (a dry run sends no request)
+        run: npx cf deploy --prebuilt --mode test --dry-run
+      # Run any D1 migration of the environment before the code that needs it (REPLACE <DATABASE_ID> with the test database's id, or delete this step when there is none):
+      # - name: Migrate the test database
+      #   run: npx cf d1 migrations apply <DATABASE_ID> --dir migrations
+      #   env:
+      #     CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      #     CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Deploy the test Worker
+        run: npx cf deploy --prebuilt --mode test
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Smoke test
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          # The run's own result is the check. With no APP_URL the deployment is judged by the deploy step alone; the notice says the smoke test did not run.
+          if [ -z "$APP_URL" ]; then echo "::notice::APP_URL is not set for this environment: the smoke test did not run"; exit 0; fi
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS --max-time 10 "$APP_URL/health"; then exit 0; fi
+            sleep 5
+          done
+          echo "the deployed Worker did not answer /health" >&2
+          exit 1
+
+  prod:
+    # Never from a dispatch. Only the push to main, after test succeeded, and only after the required reviewers of the `prod` GitHub environment approve.
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    environment: prod
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Build (no credentials needed)
+        run: npx cf build --mode prod
+      # - name: Migrate the prod database
+      #   run: npx cf d1 migrations apply <DATABASE_ID> --dir migrations
+      #   env:
+      #     CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      #     CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Deploy the prod Worker
+        run: npx cf deploy --prebuilt --mode prod
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Smoke test
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then echo "::notice::APP_URL is not set for this environment: the smoke test did not run"; exit 0; fi
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS --max-time 10 "$APP_URL/health"; then exit 0; fi
+            sleep 5
+          done
+          echo "the deployed Worker did not answer /health" >&2
+          exit 1
