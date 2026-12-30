@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test" },
-  "devDependencies": {}
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "cf": "^1.4.0"
+  }
 }
